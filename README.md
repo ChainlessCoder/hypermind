@@ -1,1 +1,5 @@
 # hypermind
+
+```nix
+nix develop
+```
