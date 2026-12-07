@@ -26,22 +26,17 @@ fn round_m_up_to_bytes(comptime m: usize) usize {
     return ((m + 7) / 8) * 8;
 }
 
-fn get_k(comptime m: usize, comptime n: usize) struct { k: u8, remainder: f32 } {
+fn get_k(comptime m: usize, comptime n: usize) f32 {
     // note: k can be zero on purpose
     const ln2: f32 = @log(2.0);
     const m_float: f32 = @floatFromInt(m);
     const n_float: f32 = @floatFromInt(n);
-    const h: f32 = (m_float / n_float) * ln2;
-    const k: u8 = @intFromFloat(@floor(h));
-    return .{
-        .k = k,
-        .remainder = h - @as(f32, @floatFromInt(k)),
-    };
+    return (m_float / n_float) * ln2;
 }
 
 fn get_fpr(comptime m: usize, comptime n: usize) f32 {
-    const raw_k = get_k(m, n);
-    const fpr: f32 = @exp2(-(@as(f32, raw_k.k) + raw_k.remainder));
+    const k = get_k(m, n);
+    const fpr: f32 = @exp2(-k);
     if (!(fpr > 0.0 and fpr < 1.0)) {
         @compileError("fpr must be between 0 and 1");
     }
@@ -76,12 +71,11 @@ fn get_m(comptime n: u16, comptime fpr: f32) u16 {
     return m;
 }
 
-const Params = struct {
+pub const Params = struct {
     fpr: f32, // more than enough precision
-    remainder: f32, // used for k
     m: u16, // no need to support more than 2^16 at this stage
     n: u16, // no need to support more than 2^16 at this stage
-    k: u8, // max 256 hashes
+    k: f32,
 };
 
 fn compute_params(
@@ -93,35 +87,29 @@ fn compute_params(
     var params: Params = undefined;
     if (m != null and n != null) {
         const resolved_m = round_m_up_to_bytes(m.?);
-        const raw_k = get_k(resolved_m, n.?);
         params = .{
             .m = resolved_m,
             .n = n.?,
-            .k = raw_k.k,
-            .remainder = raw_k.remainder,
+            .k = get_k(resolved_m, n.?),
             .fpr = get_fpr(resolved_m, n.?),
         };
     }
     if (m != null and fpr != null) {
         const resolved_m = round_m_up_to_bytes(m.?);
         const resolved_n = get_n(resolved_m, fpr.?);
-        const raw_k = get_k(resolved_m, resolved_n);
         params = .{
             .m = resolved_m,
             .n = resolved_n,
-            .k = raw_k.k,
-            .remainder = raw_k.remainder,
+            .k = get_k(resolved_m, resolved_n),
             .fpr = get_fpr(resolved_m, resolved_n),
         };
     }
     if (n != null and fpr != null) {
         const resolved_m = get_m(n.?, fpr.?);
-        const raw_k = get_k(resolved_m, n.?);
         params = .{
             .m = resolved_m,
             .n = n.?,
-            .k = raw_k.k,
-            .remainder = raw_k.remainder,
+            .k = get_k(resolved_m, n.?),
             .fpr = get_fpr(resolved_m, n.?),
         };
     }
@@ -131,10 +119,8 @@ fn compute_params(
 
 pub fn RationalBloomFilter(
     comptime params: Params,
-    comptime item_T: type,
     comptime hash_T: type,
-    comptime hash_fn: fn (item: item_T, salt: hash_T) hash_T,
-    comptime deterministic_random_fn: fn (item: item_T) f32, // used for the remainder of the rational bloom filter
+    comptime deterministic_random_fn: fn (item: []const u8, salt: hash_T) hash_T, // must be random and deterministic
 ) type {
     switch (@typeInfo(hash_T)) {
         .int => |info| {
@@ -152,6 +138,7 @@ pub fn RationalBloomFilter(
     }
 
     const bytes = params.m / 8;
+    const max_hash: f32 = @floatFromInt(std.math.maxInt(hash_T));
 
     return struct {
         const Self = @This();
@@ -165,15 +152,22 @@ pub fn RationalBloomFilter(
 
         pub fn insert(
             self: *Self,
-            item: item_T,
+            item: []const u8,
+            contribution: f32, // my own addition to the rational bloom filter logic.
+            iteration_counter: u64, // number of times forward() is called
         ) void {
-            var hash_count = @as(usize, params.k);
-            if (deterministic_random_fn(item) < params.remainder) {
-                hash_count += 1;
+            const adjusted_k = params.k * contribution;
+            var k: u8 = @intFromFloat(@floor(adjusted_k));
+
+            const activation_threshold: hash_T = @intFromFloat(
+                (adjusted_k - @as(f32, k) * max_hash),
+            );
+            if (deterministic_random_fn(item, iteration_counter) < activation_threshold) {
+                k += 1;
             }
-            var hash = hash_fn(item, 31); // just because
-            for (0..hash_count) |_| {
-                hash = hash_fn(item, hash);
+            var hash = deterministic_random_fn(item, 31); // just because
+            for (0..k) |_| {
+                hash = deterministic_random_fn(item, hash);
                 const bit_index: u16 = @intCast(hash % @as(hash_T, params.m));
                 const byte_index = bit_index / 8;
                 const bit_offset: u3 = @intCast(bit_index % 8);
@@ -184,18 +178,22 @@ pub fn RationalBloomFilter(
 
         pub fn contains(
             self: *const Self,
-            item: item_T,
+            item: []const u8,
+            contribution: f32, // my own addition to the rational bloom filter logic.
+            iteration_counter: u64, // number of times forward() is called
         ) bool {
-            var hash_count = @as(usize, params.k);
-            if (deterministic_random_fn(item) < params.remainder) {
-                hash_count += 1;
+            const adjusted_k = params.k * contribution;
+            var k: u8 = @intFromFloat(@floor(adjusted_k));
+
+            const activation_threshold: hash_T = @intFromFloat(
+                (adjusted_k - @as(f32, k) * max_hash),
+            );
+            if (deterministic_random_fn(item, iteration_counter) < activation_threshold) {
+                k += 1;
             }
-            if (hash_count == 0) {
-                return false;
-            }
-            var hash = hash_fn(item, 31); // must be the same as for insert
-            for (0..hash_count) |_| {
-                hash = hash_fn(item, hash);
+            var hash = deterministic_random_fn(item, 31); // just because
+            for (0..k) |_| {
+                hash = deterministic_random_fn(item, hash);
                 const bit_index: u16 = @intCast(hash % @as(hash_T, params.m));
                 const byte_index = bit_index / 8;
                 const bit_offset: u3 = @intCast(bit_index % 8);
@@ -205,6 +203,15 @@ pub fn RationalBloomFilter(
                 }
             }
             return true;
+        }
+
+        pub fn reset(self: *Self) void {
+            const zeroed: [bytes]u8 = @splat(0);
+            self.filter = zeroed;
+        }
+
+        pub fn length() u16 {
+            return bytes;
         }
     };
 }
