@@ -150,17 +150,22 @@ pub fn RationalBloomFilter(
             return .{ .filter = zeroed };
         }
 
+        pub fn init_from(arr: [bytes]u8) Self {
+            return .{ .filter = arr };
+        }
+
         pub fn insert(
             self: *Self,
             item: []const u8,
             contribution: f32, // my own addition to the rational bloom filter logic.
-            iteration_counter: u64, // number of times forward() is called
+            iteration_counter: hash_T, // number of times forward() is called
         ) void {
             const adjusted_k = params.k * contribution;
             var k: u8 = @intFromFloat(@floor(adjusted_k));
 
+            const fractional_k = adjusted_k - @as(f32, @floatFromInt(k));
             const activation_threshold: hash_T = @intFromFloat(
-                (adjusted_k - @as(f32, k) * max_hash),
+                fractional_k * max_hash,
             );
             if (deterministic_random_fn(item, iteration_counter) < activation_threshold) {
                 k += 1;
@@ -180,13 +185,14 @@ pub fn RationalBloomFilter(
             self: *const Self,
             item: []const u8,
             contribution: f32, // my own addition to the rational bloom filter logic.
-            iteration_counter: u64, // number of times forward() is called
+            iteration_counter: hash_T, // number of times forward() is called
         ) bool {
             const adjusted_k = params.k * contribution;
             var k: u8 = @intFromFloat(@floor(adjusted_k));
 
+            const fractional_k = adjusted_k - @as(f32, @floatFromInt(k));
             const activation_threshold: hash_T = @intFromFloat(
-                (adjusted_k - @as(f32, k) * max_hash),
+                fractional_k * max_hash,
             );
             if (deterministic_random_fn(item, iteration_counter) < activation_threshold) {
                 k += 1;
@@ -201,6 +207,9 @@ pub fn RationalBloomFilter(
                 if ((self.filter[byte_index] & mask) == 0) {
                     return false;
                 }
+            }
+            if (k == 0) {
+                return false;
             }
             return true;
         }
