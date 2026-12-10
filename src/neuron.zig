@@ -1,6 +1,33 @@
 const std = @import("std");
 const bloom_filter = @import("amq/rational_bloom_filter.zig");
 
+// creates the masks for learning / forgetting
+fn lf_mask(
+    comptime length: usize,
+    seed: u64,
+    power_of: usize,
+) [length]u8 {
+    const Mask = @Vector(length, u8);
+    if (power_of == 1) {
+        return @splat(0);
+    }
+
+    var result: Mask = @splat(0xff);
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var random_bytes: [length]u8 = undefined;
+
+    for (0..(power_of - 1)) |_| {
+        random.bytes(&random_bytes);
+
+        const random_mask: Mask = random_bytes;
+        result = result & random_mask;
+    }
+
+    return result;
+}
+
 pub fn DenseNeuron(
     comptime synapse_num: usize, // number on incoming signals, i.e. number of synapses
     comptime input_length: u16, // byte count of filter. Must be in bytes, not m
@@ -85,30 +112,33 @@ pub fn DenseNeuron(
 
         pub fn lateral_update(
             self: *Self,
+            receiving_spike_trains: *const [synapse_num][input_length]u8,
             receiving_unit_ids: *const [synapse_num]usize, // must be the same as for forward()
+            iteration_counter: hash_type, // must be the same as for forward()
             comptime neighborhood: usize, // number of neurons per layer
             neighboring_signal_strengths: [neighborhood]usize, // [neighborhood]popcount(filter)
             neighboring_spike_trains: *const [neighborhood][SpikeTrain.length()]u8,
             self_index: usize, // the index position of this neuron within the neighborhood arrays. Used to ignore its own signal and that of weaker peers.
-            learning_rate: u16, // 1/(2^learning_rate), determines push/pull step. Larger learning_rate leads to smaller update steps.
-            forget_rate: u16, // must be very significantly larger than learning rate
-            iteration_counter: hash_type,
+            learning_rate: usize, // 1/(2^learning_rate), determines push/pull step. Larger learning_rate leads to smaller update steps.
+            forget_rate: usize, // must be very significantly larger than learning rate
+            seed: u64, // required to control deterministic random behavior
         ) void {
             const filter_length = SpikeTrain.length();
-            const Row = @Vector(filter_length, u8);
+            const IRow = @Vector(input_length, u8);
+            const ORow = @Vector(filter_length, u8);
 
             var update_mask: [synapse_num]bloom_filter.ContainsResult = undefined; // used to determine if a synapse should be punished or rewarded
             @memset(&update_mask, .not_involved);
 
             const neuron_strength = neighboring_signal_strengths[self_index];
-            const neuron_spike_train: Row = neighboring_spike_trains[self_index]; // better to rely on neighboring_spike_trains rather than self.spike_train.
+            const neuron_spike_train: ORow = neighboring_spike_trains[self_index]; // better to rely on neighboring_spike_trains rather than self.spike_train.
 
             for (0..neighborhood) |i| {
                 // ignore self
                 if (i == self_index) {
                     continue;
                 }
-                const peer_spike_train: Row = neighboring_spike_trains[i];
+                const peer_spike_train: ORow = neighboring_spike_trains[i];
                 const peer_strength = neighboring_signal_strengths[i];
 
                 // ignore weaker signals
@@ -133,6 +163,31 @@ pub fn DenseNeuron(
                         .absent => update_mask[j] = .absent,
                         .not_involved => {},
                     }
+                }
+            }
+            for (0..synapse_num) |i| {
+                const input: IRow = receiving_spike_trains[i];
+                const synapse: IRow = self.synapses[i];
+                const action: bloom_filter.ContainsResult = update_mask[i];
+
+                const signal_intersection: IRow = input & synapse;
+                const signal_union: IRow = input | synapse;
+
+                switch (action) {
+                    .present => {
+                        const learning_mask = lf_mask(input_length, seed, learning_rate);
+                        self.synapses[i] = synapse ^ (signal_intersection & learning_mask);
+                    },
+                    .absent => {
+                        const learning_mask = lf_mask(input_length, seed, learning_rate);
+                        const candidate_positions = input ^ signal_intersection;
+                        self.synapses[i] = synapse ^ (candidate_positions & learning_mask);
+                    },
+                    .not_involved => {
+                        const forget_mask = lf_mask(input_length, seed, forget_rate);
+                        const candidate_positions = synapse ^ signal_intersection;
+                        self.synapses[i] = synapse ^ (candidate_positions & forget_mask);
+                    },
                 }
             }
         }
