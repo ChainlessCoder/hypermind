@@ -117,6 +117,12 @@ fn compute_params(
     return params;
 }
 
+pub const ContainsResult = enum(u2) {
+    absent,
+    present,
+    not_involved,
+};
+
 pub fn RationalBloomFilter(
     comptime params: Params,
     comptime hash_T: type,
@@ -186,7 +192,7 @@ pub fn RationalBloomFilter(
             item: []const u8,
             contribution: f32, // my own addition to the rational bloom filter logic.
             iteration_counter: hash_T, // number of times forward() is called
-        ) bool {
+        ) ContainsResult {
             const adjusted_k = params.k * contribution;
             var k: u8 = @intFromFloat(@floor(adjusted_k));
 
@@ -197,6 +203,9 @@ pub fn RationalBloomFilter(
             if (deterministic_random_fn(item, iteration_counter) < activation_threshold) {
                 k += 1;
             }
+            if (k == 0) {
+                return .not_involved;
+            }
             var hash = deterministic_random_fn(item, 31); // just because
             for (0..k) |_| {
                 hash = deterministic_random_fn(item, hash);
@@ -205,13 +214,11 @@ pub fn RationalBloomFilter(
                 const bit_offset: u3 = @intCast(bit_index % 8);
                 const mask: u8 = @as(u8, 1) << bit_offset;
                 if ((self.filter[byte_index] & mask) == 0) {
-                    return false;
+                    return .absent;
                 }
             }
-            if (k == 0) {
-                return false;
-            }
-            return true;
+
+            return .present;
         }
 
         pub fn reset(self: *Self) void {
