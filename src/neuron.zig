@@ -4,7 +4,7 @@ const bloom_filter = @import("amq/rational_bloom_filter.zig");
 // creates the masks for learning / forgetting
 fn lf_mask(
     comptime length: usize,
-    seed: u64,
+    salt: u64,
     power_of: usize,
 ) [length]u8 {
     const Mask = @Vector(length, u8);
@@ -14,7 +14,7 @@ fn lf_mask(
 
     var result: Mask = @splat(0xff);
 
-    var prng = std.Random.DefaultPrng.init(seed);
+    var prng = std.Random.DefaultPrng.init(salt);
     const random = prng.random();
     var random_bytes: [length]u8 = undefined;
 
@@ -37,9 +37,9 @@ pub fn DenseNeuron(
 ) type {
     return struct {
         const Self = @This();
-        const Synapses = [synapse_num][input_length]u8;
-        const SynapseContributions = [synapse_num]f32;
-        const SpikeTrain = bloom_filter.RationalBloomFilter(
+        pub const Synapses = [synapse_num][input_length]u8;
+        pub const SynapseContributions = [synapse_num]f32;
+        pub const SpikeTrain = bloom_filter.RationalBloomFilter(
             output_params,
             hash_type,
             deterministic_random_fn,
@@ -109,7 +109,7 @@ pub fn DenseNeuron(
             receiving_unit_ids: *const [synapse_num]usize, // must be the same as for forward()
             iteration_counter: hash_type, // must be the same as for forward()
             comptime neighborhood: usize, // number of neurons per layer
-            neighboring_signal_strengths: [neighborhood]usize, // [neighborhood]popcount(filter)
+            neighboring_signal_strengths: *const [neighborhood]usize, // [neighborhood]popcount(filter)
             neighboring_spike_trains: *const [neighborhood][SpikeTrain.length()]u8,
             self_index: usize, // the index position of this neuron within the neighborhood arrays. Used to ignore its own signal and that of weaker peers.
             update_mask: *[synapse_num]bloom_filter.ContainsResult, // output
@@ -146,31 +146,37 @@ pub fn DenseNeuron(
                     const synapse_id = receiving_unit_ids[j];
                     const synapse_id_as_byte = std.mem.asBytes(&synapse_id);
                     const synapse_contribution = synapse_contributions[j];
-                    const contained = intersection_filter.contains(
+                    update_mask[j] = intersection_filter.contains(
                         synapse_id_as_byte,
                         synapse_contribution,
                         iteration_counter,
                     );
-                    switch (contained) {
-                        .present => update_mask[j] = .present,
-                        .absent => update_mask[j] = .absent,
-                        .not_involved => {},
-                    }
                 }
+                has_processed_peer = true;
             }
-            has_processed_peer = true;
         }
 
         pub fn update(
             self: *Self,
             receiving_spike_trains: *const [synapse_num][input_length]u8,
+            iteration_counter: hash_type, // must be the same as for forward()
+            neuron_id: usize, // the unique ID of the neuron, determined on a layer basis.
             update_mask: *const [synapse_num]bloom_filter.ContainsResult,
-            learning_rate: usize, // 1/(2^learning_rate), determines push/pull step. Larger learning_rate leads to smaller update steps.
-            forget_rate: usize, // must be very significantly larger than learning rate
-            seed: u64, // required to control deterministic random behavior
+            learning_rate: usize, // 1 / 2^(learning_rate - 1), determines push/pull step. Larger learning_rate leads to smaller update steps.
+            forget_rate: usize, // 1 / 2^(forget_rate - 1), must be very significantly larger than learning rate
         ) void {
             const IRow = @Vector(input_length, u8);
             for (0..synapse_num) |i| {
+                const inp: [3]u64 = .{
+                    @as(u64, @intCast(iteration_counter)),
+                    @as(u64, @intCast(i)),
+                    @as(u64, @intCast(neuron_id)),
+                };
+                const salt = deterministic_random_fn(
+                    std.mem.asBytes(&inp),
+                    0,
+                );
+
                 const input: IRow = receiving_spike_trains[i];
                 const synapse: IRow = self.synapses[i];
                 const action: bloom_filter.ContainsResult = update_mask[i];
@@ -179,16 +185,16 @@ pub fn DenseNeuron(
 
                 switch (action) {
                     .present => {
-                        const learning_mask = lf_mask(input_length, seed, learning_rate);
+                        const learning_mask = lf_mask(input_length, salt, learning_rate);
                         self.synapses[i] = synapse ^ (signal_intersection & learning_mask);
                     },
                     .absent => {
-                        const learning_mask = lf_mask(input_length, seed, learning_rate);
+                        const learning_mask = lf_mask(input_length, salt, learning_rate);
                         const candidate_positions = input ^ signal_intersection;
                         self.synapses[i] = synapse ^ (candidate_positions & learning_mask);
                     },
                     .not_involved => {
-                        const forget_mask = lf_mask(input_length, seed, forget_rate);
+                        const forget_mask = lf_mask(input_length, salt, forget_rate);
                         const candidate_positions = synapse ^ signal_intersection;
                         self.synapses[i] = synapse ^ (candidate_positions & forget_mask);
                     },
