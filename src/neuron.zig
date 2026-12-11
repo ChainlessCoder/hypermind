@@ -46,8 +46,6 @@ pub fn DenseNeuron(
         );
 
         synapses: Synapses,
-        synapse_contributions: SynapseContributions,
-        spike_train: SpikeTrain,
 
         pub fn init_random(seed: u64) Self {
             var prng = std.Random.DefaultPrng.init(seed);
@@ -56,20 +54,14 @@ pub fn DenseNeuron(
             for (0..synapse_num) |i| {
                 random.bytes(&synapses[i]);
             }
-            const zeroed: SynapseContributions = @splat(0.0);
             return .{
                 .synapses = synapses,
-                .synapse_contributions = zeroed,
-                .spike_train = SpikeTrain.init(),
             };
         }
 
         pub fn init_from_weights(synapses: *const Synapses) Self {
-            const zeroed: SynapseContributions = @splat(0.0);
             return .{
                 .synapses = synapses.*,
-                .synapse_contributions = zeroed,
-                .spike_train = SpikeTrain.init(),
             };
         }
 
@@ -78,11 +70,13 @@ pub fn DenseNeuron(
             receiving_spike_trains: *const [synapse_num][input_length]u8,
             receiving_unit_ids: *const [synapse_num]usize,
             iteration_counter: hash_type,
+            synapse_contributions: *SynapseContributions, // output buffer
+            spike_train: *SpikeTrain, // output buffer
         ) void {
             const Row = @Vector(input_length, u8);
             const WideCounts = @Vector(input_length, usize);
 
-            self.spike_train.reset();
+            spike_train.reset();
             for (0..synapse_num) |i| {
                 const input_id: usize = receiving_unit_ids[i];
                 const input_row: Row = receiving_spike_trains[i];
@@ -100,35 +94,31 @@ pub fn DenseNeuron(
                         @as(f32, @floatFromInt(or_distances));
 
                 const synapse_id = std.mem.asBytes(&input_id);
-                self.spike_train.insert(
+                spike_train.insert(
                     synapse_id,
                     synapse_contribution,
                     iteration_counter,
                 );
 
-                self.synapse_contributions[i] = synapse_contribution;
+                synapse_contributions[i] = synapse_contribution;
             }
         }
 
-        pub fn lateral_update(
-            self: *Self,
-            receiving_spike_trains: *const [synapse_num][input_length]u8,
+        pub fn gather(
+            synapse_contributions: *const SynapseContributions,
             receiving_unit_ids: *const [synapse_num]usize, // must be the same as for forward()
             iteration_counter: hash_type, // must be the same as for forward()
             comptime neighborhood: usize, // number of neurons per layer
             neighboring_signal_strengths: [neighborhood]usize, // [neighborhood]popcount(filter)
             neighboring_spike_trains: *const [neighborhood][SpikeTrain.length()]u8,
             self_index: usize, // the index position of this neuron within the neighborhood arrays. Used to ignore its own signal and that of weaker peers.
-            learning_rate: usize, // 1/(2^learning_rate), determines push/pull step. Larger learning_rate leads to smaller update steps.
-            forget_rate: usize, // must be very significantly larger than learning rate
-            seed: u64, // required to control deterministic random behavior
+            update_mask: *[synapse_num]bloom_filter.ContainsResult, // output
         ) void {
             const filter_length = SpikeTrain.length();
-            const IRow = @Vector(input_length, u8);
             const ORow = @Vector(filter_length, u8);
 
-            var update_mask: [synapse_num]bloom_filter.ContainsResult = undefined; // used to determine if a synapse should be punished or rewarded
-            @memset(&update_mask, .not_involved);
+            @memset(update_mask, .not_involved);
+            var has_processed_peer = false;
 
             const neuron_strength = neighboring_signal_strengths[self_index];
             const neuron_spike_train: ORow = neighboring_spike_trains[self_index]; // better to rely on neighboring_spike_trains rather than self.spike_train.
@@ -150,9 +140,12 @@ pub fn DenseNeuron(
                 const intersection_filter: SpikeTrain = SpikeTrain.init_from(signal_intersection);
 
                 for (0..synapse_num) |j| {
+                    if (has_processed_peer and update_mask[j] != .absent) {
+                        continue;
+                    }
                     const synapse_id = receiving_unit_ids[j];
                     const synapse_id_as_byte = std.mem.asBytes(&synapse_id);
-                    const synapse_contribution = self.synapse_contributions[j];
+                    const synapse_contribution = synapse_contributions[j];
                     const contained = intersection_filter.contains(
                         synapse_id_as_byte,
                         synapse_contribution,
@@ -165,13 +158,24 @@ pub fn DenseNeuron(
                     }
                 }
             }
+            has_processed_peer = true;
+        }
+
+        pub fn update(
+            self: *Self,
+            receiving_spike_trains: *const [synapse_num][input_length]u8,
+            update_mask: *const [synapse_num]bloom_filter.ContainsResult,
+            learning_rate: usize, // 1/(2^learning_rate), determines push/pull step. Larger learning_rate leads to smaller update steps.
+            forget_rate: usize, // must be very significantly larger than learning rate
+            seed: u64, // required to control deterministic random behavior
+        ) void {
+            const IRow = @Vector(input_length, u8);
             for (0..synapse_num) |i| {
                 const input: IRow = receiving_spike_trains[i];
                 const synapse: IRow = self.synapses[i];
                 const action: bloom_filter.ContainsResult = update_mask[i];
 
                 const signal_intersection: IRow = input & synapse;
-                const signal_union: IRow = input | synapse;
 
                 switch (action) {
                     .present => {
